@@ -3,9 +3,8 @@
  * Run with: node proxy-server.js
  */
 
-const http = require('http');
-const https = require('https');
-const url = require('url');
+import http from 'http';
+import https from 'https';
 
 const PORT = 3001;
 
@@ -21,10 +20,10 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const parsedUrl = url.parse(req.url, true);
+  const reqUrl = new URL(req.url || '', `http://${req.headers.host}`);
   
-  if (parsedUrl.pathname === '/api/proxy') {
-    const targetUrl = parsedUrl.query.url;
+  if (reqUrl.pathname === '/api/proxy') {
+    const targetUrl = reqUrl.searchParams.get('url');
     
     if (!targetUrl) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -32,13 +31,21 @@ const server = http.createServer((req, res) => {
       return;
     }
 
-    const target = url.parse(targetUrl);
+    let target;
+    try {
+      target = new URL(targetUrl);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid URL' }));
+      return;
+    }
+
     const client = target.protocol === 'https:' ? https : http;
 
     const options = {
       hostname: target.hostname,
-      port: target.port,
-      path: target.path,
+      port: target.port || (target.protocol === 'https:' ? 443 : 80),
+      path: target.pathname + target.search,
       method: req.method,
       headers: {
         ...req.headers,
@@ -52,18 +59,27 @@ const server = http.createServer((req, res) => {
     });
 
     proxyReq.on('error', (err) => {
-      console.error('Proxy error:', err);
+      console.error('Proxy error:', err.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Proxy request failed' }));
+      res.end(JSON.stringify({ error: 'Proxy request failed', details: err.message }));
     });
 
     req.pipe(proxyReq);
   } else {
     res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+    res.end(JSON.stringify({ error: 'Not found. Use /api/proxy?url=...' }));
   }
 });
 
 server.listen(PORT, () => {
-  console.log(`Proxy server running on http://localhost:${PORT}`);
+  console.log(`✓ Proxy server running on http://localhost:${PORT}`);
+  console.log(`  Usage: /api/proxy?url=https://example.com`);
+});
+
+// Handle graceful shutdown
+process.on('SIGINT', () => {
+  console.log('\n✓ Shutting down proxy server...');
+  server.close(() => {
+    process.exit(0);
+  });
 });
