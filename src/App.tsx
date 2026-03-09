@@ -3,15 +3,27 @@ import { BrowserFrame } from './components/BrowserFrame';
 import { Sidebar } from './components/Sidebar';
 import { AddressBar } from './components/AddressBar';
 import { SettingsModal } from './components/SettingsModal';
+import { Onboarding } from './components/Onboarding';
+import { ActionOverlay } from './components/ActionVisualizer';
 import { useBrowserStore } from './store/browserStore';
 import { BrowserAgent } from './services/agent';
 import type { BrowserAction } from './types';
-import { Settings, PanelRight } from 'lucide-react';
+import { Settings, PanelRight, Keyboard } from 'lucide-react';
 
 const agent = new BrowserAgent();
 
+// Keyboard shortcuts help
+const SHORTCUTS = [
+  { key: 'Ctrl/Cmd + Enter', action: 'Send message / Execute task' },
+  { key: 'Escape', action: 'Stop agent' },
+  { key: 'Ctrl/Cmd + B', action: 'Toggle sidebar' },
+  { key: 'Ctrl/Cmd + ,', action: 'Open settings' },
+];
+
 function App() {
   const [showSettings, setShowSettings] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const frameRef = useRef<HTMLIFrameElement>(null);
   
   const {
@@ -25,16 +37,49 @@ function App() {
     completeAction,
     failAction,
     setProcessing,
+    setSimulatedCursor,
+    setHighlightElement,
   } = useBrowserStore();
 
-  // Initialize agent when config changes
+  // Check onboarding on mount
+  useEffect(() => {
+    const hasSeenOnboarding = localStorage.getItem('agent-browser-onboarding');
+    if (!hasSeenOnboarding) {
+      setShowOnboarding(true);
+    }
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl/Cmd + B - Toggle sidebar
+      if ((e.ctrlKey || e.metaKey) && e.key === 'b') {
+        e.preventDefault();
+        toggleSidebar();
+      }
+      // Ctrl/Cmd + , - Open settings
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setShowSettings(true);
+      }
+      // ? - Show shortcuts
+      if (e.key === '?' && !e.ctrlKey && !e.metaKey) {
+        setShowShortcuts(true);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [toggleSidebar]);
+
+  // Initialize agent
   useEffect(() => {
     if (llmConfig) {
       agent.initialize(llmConfig);
     }
   }, [llmConfig]);
 
-  // Set up agent callbacks
+  // Agent callbacks
   useEffect(() => {
     agent.onAction(async (action: BrowserAction) => {
       addAction(action);
@@ -50,9 +95,7 @@ function App() {
       }
     });
 
-    agent.onScreenshot(async () => {
-      return captureScreenshot();
-    });
+    agent.onScreenshot(async () => captureScreenshot());
   }, []);
 
   const executeAction = async (action: BrowserAction): Promise<any> => {
@@ -61,21 +104,37 @@ function App() {
 
     const frameDoc = frame.contentDocument || frame.contentWindow.document;
 
+    // Show visual feedback
+    if (action.type === 'click' && action.params.x && action.params.y) {
+      setSimulatedCursor({ x: action.params.x, y: action.params.y, visible: true });
+      await new Promise(r => setTimeout(r, 300));
+    }
+
     switch (action.type) {
       case 'navigate':
         frame.src = action.params.url;
         await new Promise(r => setTimeout(r, 2000));
+        setSimulatedCursor(null);
         return { success: true, url: action.params.url };
 
       case 'click':
-        simulateClick(action.params.x, action.params.y);
+        await simulateClick(action.params.x, action.params.y, frameDoc);
+        setSimulatedCursor(null);
         return { success: true };
 
       case 'clickElement':
-        const clickEl = frameDoc.getElementById(action.params.elementId) ||
-                   frameDoc.querySelector(action.params.selector);
+        const clickEl = frameDoc.querySelector(action.params.selector) ||
+                   frameDoc.getElementById(action.params.elementId);
         if (clickEl) {
+          const rect = clickEl.getBoundingClientRect();
+          setHighlightElement({
+            tagName: clickEl.tagName.toLowerCase(),
+            bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            center: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 },
+          });
+          await new Promise(r => setTimeout(r, 300));
           (clickEl as HTMLElement).click();
+          setHighlightElement(null);
           return { success: true };
         }
         throw new Error('Element not found');
@@ -114,7 +173,9 @@ function App() {
         return { success: true };
 
       case 'hover':
-        // Visual feedback only - real hover requires more complex implementation
+        setSimulatedCursor({ x: action.params.x, y: action.params.y, visible: true });
+        await new Promise(r => setTimeout(r, 500));
+        setSimulatedCursor(null);
         return { success: true };
 
       case 'wait':
@@ -130,34 +191,27 @@ function App() {
     }
   };
 
-  const simulateClick = (x: number, y: number) => {
-    const overlay = document.getElementById('cursor-overlay');
-    if (overlay) {
-      overlay.style.left = `${x}px`;
-      overlay.style.top = `${y}px`;
-      overlay.style.display = 'block';
-      
-      setTimeout(() => {
-        overlay.style.display = 'none';
-      }, 500);
+  const simulateClick = async (x: number, y: number, frameDoc: Document) => {
+    // Create visual cursor
+    setSimulatedCursor({ x, y, visible: true });
+    
+    // Wait for visual effect
+    await new Promise(r => setTimeout(r, 500));
+
+    // Perform click
+    const el = frameDoc.elementFromPoint(x, y) as HTMLElement;
+    if (el) {
+      el.click();
     }
 
-    const frame = frameRef.current;
-    if (frame?.contentWindow) {
-      const frameDoc = frame.contentDocument || frame.contentWindow.document;
-      const el = frameDoc.elementFromPoint(x, y) as HTMLElement;
-      if (el) {
-        el.click();
-      }
-    }
+    // Hide cursor after delay
+    await new Promise(r => setTimeout(r, 200));
+    setSimulatedCursor(null);
   };
 
   const captureScreenshot = async (): Promise<string> => {
-    const frame = frameRef.current;
-    if (!frame) return '';
-
-    // Use html2canvas or similar in production
-    // For now, return a placeholder
+    // In a real implementation, use html2canvas or similar
+    // For now, return empty to avoid errors
     return '';
   };
 
@@ -176,10 +230,8 @@ function App() {
       timestamp: Date.now(),
     });
 
-    const screenshot = await captureScreenshot();
-
     try {
-      const response = await agent.chatWithVision(message, screenshot || undefined);
+      const response = await agent.chatWithVision(message);
       
       addMessage({
         id: (Date.now() + 1).toString(),
@@ -188,7 +240,6 @@ function App() {
         timestamp: Date.now(),
       });
 
-      // Parse and execute any actions
       const parsed = agent.parseResponse(response);
       if (parsed.action) {
         await executeAction(parsed.action);
@@ -197,7 +248,7 @@ function App() {
       addMessage({
         id: (Date.now() + 1).toString(),
         role: 'assistant',
-        content: `Error: ${error}`,
+        content: `❌ Error: ${error}`,
         timestamp: Date.now(),
       });
     } finally {
@@ -236,7 +287,7 @@ function App() {
           className={`p-2 rounded-lg transition-colors ${
             isSidebarOpen ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-700'
           }`}
-          title="Toggle Copilot"
+          title="Toggle Sidebar (Ctrl+B)"
         >
           <PanelRight size={20} />
         </button>
@@ -245,45 +296,93 @@ function App() {
           <AddressBar />
         </div>
 
-        <button
-          onClick={() => setShowSettings(true)}
-          className="p-2 text-gray-400 hover:text-white hover:bg-gray-700 rounded-lg transition-colors"
-          title="Settings"
-        >
-          <Settings size={20} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setShowShortcuts(true)}
+            className="p-2 text-gray-400 hover:text-white hover:bg-gray-700 rounded-lg transition-colors"
+            title="Keyboard Shortcuts (?)"
+          >
+            <Keyboard size={20} />
+          </button>
+          
+          <button
+            onClick={() => setShowSettings(true)}
+            className="p-2 text-gray-400 hover:text-white hover:bg-gray-700 rounded-lg transition-colors"
+            title="Settings (Ctrl+,)"
+          >
+            <Settings size={20} />
+          </button>
+        </div>
       </header>
 
       {/* Main Content */}
       <div className="flex flex-1 overflow-hidden">
-        <div className={`flex-1 relative ${isSidebarOpen ? 'mr-0' : ''}`}>
+        <div className="flex-1 relative">
           <BrowserFrame ref={frameRef} />
-          
-          {/* Simulated Cursor Overlay */}
-          <div
-            id="cursor-overlay"
-            className="simulated-cursor fixed w-4 h-4 bg-blue-500 rounded-full pointer-events-none hidden"
-            style={{ transform: 'translate(-50%, -50%)' }}
-          >
-            <div className="absolute inset-0 bg-blue-500 rounded-full animate-ping opacity-50"></div>
-          </div>
+          <ActionOverlay />
         </div>
 
         {isSidebarOpen && (
           <Sidebar 
             onSendMessage={handleSendMessage}
             onExecuteTask={handleTaskExecution}
+            onOpenSettings={() => setShowSettings(true)}
           />
         )}
       </div>
 
-      {/* Settings Modal */}
+      {/* Modals */}
+      {showOnboarding && (
+        <Onboarding
+          onComplete={() => setShowOnboarding(false)}
+          onSkip={() => setShowOnboarding(false)}
+        />
+      )}
+
       {showSettings && (
         <SettingsModal
           config={llmConfig}
           onSave={setLLMConfig}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {showShortcuts && (
+        <div 
+          className="fixed inset-0 bg-black/70 flex items-center justify-center z-50"
+          onClick={() => setShowShortcuts(false)}
+        >
+          <div 
+            className="bg-gray-800 rounded-xl p-6 w-full max-w-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-semibold flex items-center gap-2">
+                <Keyboard size={20} />
+                Keyboard Shortcuts
+              </h2>
+              <button 
+                onClick={() => setShowShortcuts(false)}
+                className="text-gray-400 hover:text-white"
+              >
+                ×
+              </button>
+            </div>
+            
+            <div className="space-y-2">
+              {SHORTCUTS.map(({ key, action }) => (
+                <div key={key} className="flex items-center justify-between py-2 border-b border-gray-700 last:border-0">
+                  <span className="text-gray-300">{action}</span>
+                  <kbd className="px-2 py-1 bg-gray-700 rounded text-sm font-mono">{key}</kbd>
+                </div>
+              ))}
+            </div>
+            
+            <p className="mt-4 text-sm text-gray-500 text-center">
+              Press ? to show this help
+            </p>
+          </div>
+        </div>
       )}
     </div>
   );
